@@ -1,4 +1,5 @@
 *
 !keys/par2cmdline-release.gpg
 !licenses
+!runtime-deps.alpine
 !runtime-deps.ubuntu

@@ -1,0 +1,118 @@
+# syntax=docker/dockerfile:1.27.0@sha256:bde3983e9c939224420ddaf6b784cc30e09b035a4dea01f581230c50809f372e
+# check=error=true
+
+ARG BASE_IMAGE=alpine:3.24
+
+FROM ${BASE_IMAGE} AS source
+RUN apk add --no-cache gpgv
+ARG VERSION
+ARG SOURCE_SHA256
+ADD --checksum=sha256:${SOURCE_SHA256} https://github.com/Parchive/par2cmdline/releases/download/v${VERSION}/par2cmdline-${VERSION}.tar.gz /src/
+ADD https://github.com/Parchive/par2cmdline/releases/download/v${VERSION}/par2cmdline-${VERSION}.tar.gz.sig /src/
+# Ike Devolder's release signing key, fingerprint DB22 77BC D500 AA38 2561 0BDD DB32 3392 796C A067
+COPY keys/par2cmdline-release.gpg /tmp/par2cmdline-release.gpg
+WORKDIR /src
+RUN set -eu; \
+    gpgv --keyring /tmp/par2cmdline-release.gpg "par2cmdline-${VERSION}.tar.gz.sig" "par2cmdline-${VERSION}.tar.gz"; \
+    mkdir par2cmdline; \
+    tar -xzf "par2cmdline-${VERSION}.tar.gz" -C par2cmdline --strip-components=1
+
+FROM ${BASE_IMAGE} AS build
+SHELL ["/bin/ash", "-eo", "pipefail", "-c"]
+RUN apk add --no-cache \
+      build-base \
+      cmake \
+      samurai \
+      scanelf
+COPY --link --from=source /src/par2cmdline /src/par2cmdline
+WORKDIR /src/par2cmdline
+ARG JOBS
+# cxxopts, the option parser, is the copy in libs/cxxopts. The license files
+# below cover par2cmdline, cxxopts and the Unicode tables only, so a release
+# that bundles another library stops here until they are updated. The test
+# suite runs serially, as in upstream's CI. The install also writes the static
+# libpar2 library, its headers, CMake files and man pages, which are removed;
+# anything else it writes makes the checks after it fail.
+RUN set -eu; \
+    set -- libs/*; \
+    if [ "$*" != 'libs/CMakeLists.txt libs/cxxopts' ]; then \
+      echo "libs/ holds more than cxxopts: $*" >&2; \
+      exit 1; \
+    fi; \
+    set -- \
+      -G Ninja \
+      -DCMAKE_BUILD_TYPE=Release \
+      -DCMAKE_INSTALL_PREFIX=/usr/local \
+      -DPAR2_BUILD_TESTS=ON \
+      -DPAR2_SYSTEM_CXXOPTS=OFF; \
+    cmake -S . -B build-cmake "$@"; \
+    printf '%s\n' "$*" > /tmp/cmake-options; \
+    cmake --build build-cmake -j"${JOBS:-$(nproc)}"; \
+    ctest --test-dir build-cmake --output-on-failure; \
+    DESTDIR=/out cmake --install build-cmake; \
+    rm -rf /out/usr/local/include /out/usr/local/lib /out/usr/local/lib64 /out/usr/local/share/man; \
+    rmdir /out/usr/local/share; \
+    set -- /out/usr/local/*; \
+    test "$*" = /out/usr/local/bin; \
+    set -- /out/usr/local/bin/*; \
+    test "$*" = '/out/usr/local/bin/par2 /out/usr/local/bin/par2create /out/usr/local/bin/par2repair /out/usr/local/bin/par2verify'; \
+    for alias in par2create par2repair par2verify; do \
+      test "$(readlink "/out/usr/local/bin/$alias")" = par2; \
+    done; \
+    strip --strip-unneeded /out/usr/local/bin/par2
+
+ARG BASE_IMAGE
+ARG VERSION
+# par2 may only load musl and the C++ runtime libraries.
+# licenses/ holds the Unicode License v3, which covers the Unicode tables in
+# src/unicodedata.h; the source tree has no copy of it.
+# runtime-deps lists the so: names par2 needs, plus the packages in
+# runtime-deps.alpine.
+RUN --mount=type=bind,source=runtime-deps.alpine,target=/tmp/runtime-deps.extra \
+    --mount=type=bind,source=licenses,target=/tmp/licenses.extra \
+    set -eu; \
+    /out/usr/local/bin/par2 -V > /tmp/par2-version; \
+    test "$(cat /tmp/par2-version)" = "par2cmdline version ${VERSION}"; \
+    scanelf --needed --nobanner --format '%n#p' --recursive /out/usr/local | tr ',' '\n' | sort -u > /tmp/needed; \
+    if grep -Ev -e '^$' -e '^libc\.musl-[a-z0-9_]+\.so\.1$' -e '^libstdc\+\+\.so\.6$' -e '^libgcc_s\.so\.1$' /tmp/needed; then \
+      echo "par2 loads more than musl and the C++ runtime libraries" >&2; \
+      exit 1; \
+    fi; \
+    meta=/out/usr/local/share/randomcontainers/par2cmdline; \
+    mkdir -p "$meta/licenses"; \
+    cp COPYING "$meta/licenses/"; \
+    cp libs/cxxopts/LICENSE "$meta/licenses/cxxopts-LICENSE"; \
+    grep -q 'Permission is hereby granted' "$meta/licenses/cxxopts-LICENSE"; \
+    cp /tmp/licenses.extra/Unicode-3.0 "$meta/licenses/Unicode-3.0"; \
+    grep -q 'UNICODE LICENSE V3' "$meta/licenses/Unicode-3.0"; \
+    echo "${VERSION}" > "$meta/version"; \
+    printf '%s\n' \
+      "https://github.com/Parchive/par2cmdline/releases/download/v${VERSION}/par2cmdline-${VERSION}.tar.gz" \
+      "https://github.com/Parchive/par2cmdline/releases/download/v${VERSION}/par2cmdline-${VERSION}.tar.gz.sig" \
+      "https://github.com/randomcontainers/par2cmdline/releases/tag/v${VERSION}" \
+      > "$meta/source"; \
+    { \
+      echo "base: ${BASE_IMAGE}"; \
+      echo "compiler: $(c++ --version | head -n 1)"; \
+      echo "cmake: $(cmake --version | head -n 1)"; \
+      echo "options: $(cat /tmp/cmake-options)"; \
+      cat /tmp/par2-version; \
+    } > "$meta/buildinfo"; \
+    while read -r so; do \
+      if [ -n "$so" ] && [ -z "$(find /out -name "$so" -print -quit)" ]; then echo "so:$so"; fi; \
+    done < /tmp/needed > /tmp/elf-deps; \
+    test -s /tmp/elf-deps; \
+    sort -u /tmp/elf-deps /tmp/runtime-deps.extra > "$meta/runtime-deps"
+
+FROM ${BASE_IMAGE} AS slim
+COPY --link --from=build /out/usr/local/ /usr/local/
+RUN set -eu; \
+    xargs apk add --no-cache ca-certificates tini tzdata < /usr/local/share/randomcontainers/par2cmdline/runtime-deps; \
+    addgroup -g 1000 app; \
+    adduser -D -u 1000 -G app app; \
+    install -d -m 1777 /work /cache
+ENV LANG=C.UTF-8 XDG_CACHE_HOME=/cache
+WORKDIR /work
+USER 1000:1000
+ENTRYPOINT ["tini", "--", "par2"]
+CMD ["--help"]
