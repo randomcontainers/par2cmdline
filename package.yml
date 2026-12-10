@@ -1,0 +1,271 @@
+name: par2cmdline
+title: par2cmdline
+summary: Creates PAR2 recovery files for a set of files, and uses them to verify the files and repair them when they are damaged or missing.
+homepage: https://github.com/Parchive/par2cmdline
+# par2cmdline is under GPL-2.0-or-later. cxxopts, the header-only option
+# parser in libs/cxxopts that is compiled into par2, is under MIT.
+# src/unicodedata.h holds Unicode tables generated from the Unicode Character
+# Database (Unicode-3.0).
+license: GPL-2.0-or-later AND MIT AND Unicode-3.0
+source-release: true
+upstream:
+  source: github-release
+  repository: Parchive/par2cmdline
+  # Release tags look like v2.0.0.
+  tag-pattern: '^v(\d+\.\d+\.\d+)$'
+  version-template: '{1}'
+  versioning: semver
+  version: 2.0.0
+  # Leaves time for a fix release such as 2.0.1 to replace a broken release.
+  cooldown: 72h
+  artifact:
+    url: https://github.com/Parchive/par2cmdline/releases/download/v{version}/par2cmdline-{version}.tar.gz
+    checksums:
+      url: https://github.com/Parchive/par2cmdline/releases/download/v{version}/checksums.sha512
+      algorithm: sha512
+    signature: https://github.com/Parchive/par2cmdline/releases/download/v{version}/par2cmdline-{version}.tar.gz.sig
+    sha256: c8d69d535bc9e96bdd73229af61858948861226ea2daf86a29adf9614f9d7cc7
+image:
+  entrypoint: [par2]
+  cmd: [--help]
+test:
+  - |
+    par2 -V > version.txt
+    printf 'par2cmdline version %s\n' "$VERSION" > want.txt
+    if ! cmp -s want.txt version.txt; then
+      echo "expected par2 -V to print 'par2cmdline version $VERSION', got:" >&2
+      cat version.txt >&2
+      exit 1
+    fi
+    par2 -VV > copyright.txt
+    for line in "par2cmdline version $VERSION" 'par2cmdline comes with ABSOLUTELY NO WARRANTY.' \
+      'Free Software Foundation; either version 2 of the License, or (at your'; do
+      if ! grep -Fqx "$line" copyright.txt; then
+        echo "par2 -VV does not print the line: $line" >&2
+        cat copyright.txt >&2
+        exit 1
+      fi
+    done
+    par2 --help > help.txt
+    if [ "$(head -n 1 help.txt)" != 'Usage:' ] \
+      || ! grep -Fqx '  par2 c(reate) [options] <PAR2 file> [files] : Create PAR2 files' help.txt; then
+      echo "unexpected par2 --help output:" >&2
+      cat help.txt >&2
+      exit 1
+    fi
+    # par2create, par2verify and par2repair run par2 with that operation.
+    for alias in par2create par2verify par2repair; do
+      target="$(readlink "/usr/local/bin/$alias")"
+      if [ "$target" != par2 ]; then
+        echo "expected /usr/local/bin/$alias to link to par2, got '$target'" >&2
+        exit 1
+      fi
+    done
+    status=0
+    par2 x set.par2 > invalid.out 2> invalid.err || status=$?
+    if [ "$status" != 3 ] || ! grep -Fqx 'Invalid operation specified: x' invalid.err; then
+      echo "expected exit status 3 and 'Invalid operation specified: x', got $status:" >&2
+      cat invalid.err >&2
+      exit 1
+    fi
+  - |
+    # Exit status: 0 when the files are intact, 1 when they can be repaired,
+    # 2 when there are not enough recovery blocks.
+    mkdir -p set/docs orig
+    head -c 1048576 /dev/urandom > set/random.bin
+    i=0
+    while [ "$i" -lt 300 ]; do echo "line $i of a text file"; i=$((i + 1)); done > set/docs/notes.txt
+    cp set/random.bin set/docs/notes.txt orig/
+    # 64 + 1 source blocks of 16 KiB, and 8 recovery blocks in two files of 4.
+    par2 create -s16384 -c8 -n2 -u set/recovery.par2 set/random.bin set/docs/notes.txt > create.txt
+    tr '\r' '\n' < create.txt > create.lines
+    for line in 'Block size: 16384' 'Source file count: 2' 'Source block count: 65' \
+      'Recovery block count: 8' 'Recovery file count: 2' 'Done'; do
+      if ! grep -Fqx "$line" create.lines; then
+        echo "par2 create did not print the line: $line" >&2
+        cat create.lines >&2
+        exit 1
+      fi
+    done
+    (cd set && printf '%s\n' *.par2) > files.txt
+    printf '%s\n' recovery.par2 recovery.vol0+4.par2 recovery.vol4+4.par2 > want.txt
+    if ! cmp -s want.txt files.txt; then
+      echo "expected recovery.par2, recovery.vol0+4.par2 and recovery.vol4+4.par2, got:" >&2
+      cat files.txt >&2
+      exit 1
+    fi
+    par2 verify -q set/recovery.par2 > verify.txt
+    for line in 'Target: "random.bin" - found.' 'Target: "docs/notes.txt" - found.' \
+      'All files are correct, repair is not required.'; do
+      grep -Fqx "$line" verify.txt || { echo "missing: $line" >&2; cat verify.txt >&2; exit 1; }
+    done
+    # Seven bytes in block 32 of random.bin change, and notes.txt is lost.
+    printf 'damaged' | dd of=set/random.bin bs=1 seek=524388 conv=notrunc 2> /dev/null
+    rm set/docs/notes.txt
+    status=0
+    par2 verify -q set/recovery.par2 > damaged.txt || status=$?
+    if [ "$status" != 1 ]; then echo "expected verify to exit 1, got $status" >&2; cat damaged.txt >&2; exit 1; fi
+    for line in 'Target: "random.bin" - damaged. Found 63 of 64 data blocks.' \
+      'Target: "docs/notes.txt" - missing.' 'Repair is required.' 'Repair is possible.'; do
+      grep -Fqx "$line" damaged.txt || { echo "missing: $line" >&2; cat damaged.txt >&2; exit 1; }
+    done
+    par2 repair -q set/recovery.par2 > repair.txt
+    grep -Fqx 'Repair complete.' repair.txt || { cat repair.txt >&2; exit 1; }
+    cmp orig/random.bin set/random.bin
+    cmp orig/notes.txt set/docs/notes.txt
+    # The damaged file is kept as random.bin.1.
+    if cmp -s orig/random.bin set/random.bin.1 || [ "$(wc -c < set/random.bin.1)" -ne 1048576 ]; then
+      echo "expected the damaged copy in set/random.bin.1" >&2
+      exit 1
+    fi
+    rm set/random.bin set/random.bin.1
+    status=0
+    par2 verify -q set/recovery.par2 > lost.txt || status=$?
+    if [ "$status" != 2 ] || ! grep -Fqx 'Repair is not possible.' lost.txt \
+      || ! grep -Fqx 'You need 56 more recovery blocks to be able to repair.' lost.txt; then
+      echo "expected exit status 2 and 56 missing recovery blocks, got $status:" >&2
+      cat lost.txt >&2
+      exit 1
+    fi
+    # -p deletes the PAR2 files once the set is complete.
+    cp orig/random.bin set/
+    par2 repair -q -p set/recovery.par2 > purge.txt
+    for f in recovery.par2 recovery.vol0+4.par2 recovery.vol4+4.par2; do
+      if [ -e "set/$f" ]; then echo "-p left set/$f behind:" >&2; cat purge.txt >&2; exit 1; fi
+    done
+    cmp orig/random.bin set/random.bin
+  - |
+    # A file found under another name is renamed back instead of rebuilt.
+    mkdir -p moved
+    head -c 200000 /dev/urandom > moved/a.bin
+    head -c 100000 /dev/urandom > moved/b.bin
+    cp moved/a.bin a.orig
+    par2 create -q -q -r10 moved/moved.par2 moved/a.bin moved/b.bin
+    mv moved/a.bin moved/renamed.bin
+    status=0
+    par2 verify -q moved/moved.par2 moved/renamed.bin > renamed.txt || status=$?
+    if [ "$status" != 1 ] || ! grep -Fq '"renamed.bin" - is a match for "a.bin".' renamed.txt; then
+      echo "expected exit status 1 and renamed.bin matched to a.bin, got $status:" >&2
+      cat renamed.txt >&2
+      exit 1
+    fi
+    par2 repair -q moved/moved.par2 moved/renamed.bin > renamed-repair.txt
+    cmp a.orig moved/a.bin
+    if [ -e moved/renamed.bin ]; then echo "renamed.bin was not moved back to a.bin" >&2; exit 1; fi
+  - |
+    # -R looks for files matching the quoted pattern in every subdirectory.
+    name="$(printf 'caf\303\251.bin')"
+    mkdir -p tree/a/b
+    head -c 50000 /dev/urandom > tree/top.bin
+    head -c 70000 /dev/urandom > tree/a/one.bin
+    head -c 30000 /dev/urandom > "tree/a/b/$name"
+    printf 'not protected\n' > tree/a/notes.txt
+    cp "tree/a/b/$name" utf8.orig
+    cp tree/a/one.bin one.orig
+    par2 create -q -q -R -r30 tree/tree.par2 'tree/*.bin'
+    par2 verify -q tree/tree.par2 > tree.txt
+    grep '^Target: ' tree.txt | LC_ALL=C sort > targets.txt
+    printf 'Target: "%s" - found.\n' "a/b/$name" a/one.bin top.bin | LC_ALL=C sort > want.txt
+    if ! cmp -s want.txt targets.txt; then
+      echo "expected the three .bin files and nothing else, got:" >&2
+      cat tree.txt >&2
+      exit 1
+    fi
+    rm "tree/a/b/$name"
+    printf 'damaged' | dd of=tree/a/one.bin bs=1 seek=35000 conv=notrunc 2> /dev/null
+    par2 repair -q tree/tree.par2 > tree-repair.txt
+    cmp utf8.orig "tree/a/b/$name"
+    cmp one.orig tree/a/one.bin
+  - |
+    # GHSA-cw55-67pr-cr5w, fixed in 2.0.0: a repair must not follow a link
+    # that replaced a directory inside the base path and write outside it.
+    mkdir -p link/base/sub link/outside
+    printf 'archive controlled content\n' > link/base/sub/data.bin
+    par2 create -q -q -r100 -B link/base link/base/recovery.par2 link/base/sub/data.bin
+    rm -r link/base/sub
+    ln -s "$PWD/link/outside" link/base/sub
+    status=0
+    par2 repair -q -B link/base link/base/recovery.par2 > link.out 2>&1 || status=$?
+    if [ "$status" = 0 ] || [ -e link/outside/data.bin ]; then
+      echo "repair wrote through the linked directory (exit status $status):" >&2
+      cat link.out >&2
+      exit 1
+    fi
+    # The same holds for a complete copy that would be renamed into place.
+    mkdir -p move/base/sub move/outside
+    printf 'archive controlled content\n' > move/base/sub/data.bin
+    par2 create -q -q -r100 -B move/base move/base/recovery.par2 move/base/sub/data.bin
+    mv move/base/sub/data.bin move/base/copy.data
+    rmdir move/base/sub
+    ln -s "$PWD/move/outside" move/base/sub
+    status=0
+    par2 repair -q -B move/base move/base/recovery.par2 move/base/copy.data > move.out 2>&1 || status=$?
+    if [ "$status" = 0 ] || [ -e move/outside/data.bin ]; then
+      echo "repair renamed a file through the linked directory (exit status $status):" >&2
+      cat move.out >&2
+      exit 1
+    fi
+    # With a real directory in place of the link, the repair goes through.
+    rm link/base/sub
+    mkdir link/base/sub
+    par2 repair -q -B link/base link/base/recovery.par2 > relinked.txt
+    printf 'archive controlled content\n' > want.txt
+    cmp want.txt link/base/sub/data.bin
+  - |
+    mkdir -p threads
+    head -c 300000 /dev/urandom > threads/one.bin
+    head -c 200000 /dev/urandom > threads/two.bin
+    par2 create -q -q -t1 -T1 -m16 -r20 threads/set.par2 threads/one.bin threads/two.bin
+    par2 verify -q -t2 -T2 -m16 threads/set.par2 > threads.txt
+    grep -Fqx 'All files are correct, repair is not required.' threads.txt || { cat threads.txt >&2; exit 1; }
+    if [ "$(stat -c %u threads.txt)" != "$(id -u)" ] || [ "$(stat -c %u threads/set.par2)" != "$(id -u)" ]; then
+      echo "expected the files written to belong to UID $(id -u)" >&2
+      exit 1
+    fi
+examples:
+  - title: Create recovery files with 10% redundancy for an archive
+    command: docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/work" ghcr.io/randomcontainers/par2cmdline create -r10 -m1024 -t4 backup.par2 backup.tar
+  - title: Check the archive against its recovery files
+    command: docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/work" ghcr.io/randomcontainers/par2cmdline verify backup.par2
+  - title: Repair or recreate damaged and missing files
+    command: docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/work" ghcr.io/randomcontainers/par2cmdline repair backup.par2
+  - title: Split a directory into 7z volumes and protect them with recovery files
+    command: docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/work" --entrypoint sh ghcr.io/randomcontainers/par2cmdline -c '7zz a -v1g backup.7z photos && par2 create -r10 backup.par2 backup.7z.*'
+combos:
+  - with: [7zip]
+    default: true
+    base: par2cmdline
+    summary: par2cmdline with 7-Zip, for splitting data into archive volumes, protecting them with recovery files and extracting them after a repair.
+    test:
+      - |
+        mkdir -p payload
+        head -c 600000 /dev/urandom > payload/random.bin
+        printf 'a small text file\n' > payload/readme.txt
+        7zz a -v256k -mx=1 backup.7z payload > /dev/null
+        printf '%s\n' backup.7z.* > volumes.txt
+        printf '%s\n' backup.7z.001 backup.7z.002 backup.7z.003 > want.txt
+        if ! cmp -s want.txt volumes.txt; then
+          echo "expected three 256 KiB volumes, got:" >&2
+          cat volumes.txt >&2
+          exit 1
+        fi
+        # 16 + 16 + 5 source blocks of 16 KiB and 24 recovery blocks.
+        par2 create -q -q -s16384 -c24 backup.par2 backup.7z.001 backup.7z.002 backup.7z.003
+        rm backup.7z.002
+        printf 'damaged' | dd of=backup.7z.003 bs=1 seek=1000 conv=notrunc 2> /dev/null
+        if 7zz t backup.7z.001 > /dev/null 2>&1; then
+          echo "7-Zip accepted the archive without its second volume" >&2
+          exit 1
+        fi
+        status=0
+        par2 verify -q backup.par2 > verify.txt || status=$?
+        if [ "$status" != 1 ] || ! grep -Fqx 'Repair is possible.' verify.txt; then
+          echo "expected verify to exit 1 with 'Repair is possible.', got $status:" >&2
+          cat verify.txt >&2
+          exit 1
+        fi
+        par2 repair -q backup.par2 > repair.txt
+        7zz t backup.7z.001 > /dev/null
+        7zz x -oout backup.7z.001 > /dev/null
+        cmp payload/random.bin out/payload/random.bin
+        cmp payload/readme.txt out/payload/readme.txt
