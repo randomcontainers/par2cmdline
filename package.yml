@@ -15,7 +15,7 @@ upstream:
   tag-pattern: '^v(\d+\.\d+\.\d+)$'
   version-template: '{1}'
   versioning: semver
-  version: 2.0.0
+  version: 2.1.0
   # Leaves time for a fix release such as 2.0.1 to replace a broken release.
   cooldown: 72h
   artifact:
@@ -24,7 +24,7 @@ upstream:
       url: https://github.com/Parchive/par2cmdline/releases/download/v{version}/checksums.sha512
       algorithm: sha512
     signature: https://github.com/Parchive/par2cmdline/releases/download/v{version}/par2cmdline-{version}.tar.gz.sig
-    sha256: c8d69d535bc9e96bdd73229af61858948861226ea2daf86a29adf9614f9d7cc7
+    sha256: 058addde4a28cf2ec5a010e997a47ffe4872bfcf0812b2fbd27c1762762f2ea6
 image:
   entrypoint: [par2]
   cmd: [--help]
